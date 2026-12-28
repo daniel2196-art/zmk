@@ -11,6 +11,7 @@
 #include <zephyr/sys/util.h>
 #include <zephyr/init.h>
 #include <zephyr/devicetree.h>
+#include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/keycode_state_changed.h>
@@ -383,7 +384,7 @@ static bool led_b_inited = false;
 #endif
 
 static __maybe_unused void macro_led_set(const struct gpio_dt_spec *spec, bool *inited, bool on) {
-    if (!gpio_is_ready_dt(spec)) return;
+    if (!device_is_ready(spec->port)) return;
     if (!(*inited)) {
         gpio_pin_configure_dt(spec, on ? GPIO_OUTPUT_ACTIVE : GPIO_OUTPUT_INACTIVE);
         *inited = true;
@@ -451,13 +452,13 @@ static void update_macro_leds(uint32_t now) {
 // =========================================================================
 static void register_code(uint32_t encoded) {
     macro_sending = true;
-    raise_zmk_keycode_state_changed_from_encoded(encoded, true, k_uptime_get());
+    ZMK_EVENT_RAISE(zmk_keycode_state_changed_from_encoded(encoded, true, k_uptime_get()));
     macro_sending = false;
 }
 
 static void unregister_code(uint32_t encoded) {
     macro_sending = true;
-    raise_zmk_keycode_state_changed_from_encoded(encoded, false, k_uptime_get());
+    ZMK_EVENT_RAISE(zmk_keycode_state_changed_from_encoded(encoded, false, k_uptime_get()));
     macro_sending = false;
 }
 
@@ -1768,7 +1769,8 @@ static void macro_work_handler(struct k_work *work) {
     }
 }
 
-static int custom_macro_led_init(void) {
+static int custom_macro_led_init(const struct device *dev) {
+    ARG_UNUSED(dev);
     k_work_reschedule(&macro_work, K_MSEC(500));
     return 0;
 }
