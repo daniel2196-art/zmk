@@ -1,10 +1,17 @@
 /*
  * Custom Human-like Macro Module for ZMK (Ported from Keychron C2 Pro 8K QMK keymap.c)
  * Target: Keychron B1 Pro (keychron_bpro branch)
+ * Includes:
+ *   - All indicator LEDs forced OFF when idle (500ms refresh + boot init)
+ *   - Macro-only blinking (F10: caps_led, F11: blue_led, F12: myled_r/g/b)
+ *   - Exclusion of direct switch/charging positions (77~81: m/w, bt, 24g, ch, ch done)
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/init.h>
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/gpio.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/keycode_state_changed.h>
 #include <zmk/events/position_state_changed.h>
@@ -13,6 +20,10 @@
 
 #define TIMER_DIFF_32(now, start) ((uint32_t)((now) - (start)))
 #define timer_read32()            k_uptime_get_32()
+
+// B1 Pro 오버레이 기준 실제 키는 인덱스 0~76(77개)
+// 인덱스 77~81은 RC(8,0)~RC(8,4) (m/w, bt, 24g, ch, ch done) 스위치/충전 핀이므로 제외
+#define PHYS_KEY_POS_LIMIT        77U
 
 // =========================================================================
 // [1] 사용자 설정 (시간은 모두 ms 단위: 1000ms = 1초)
@@ -222,7 +233,7 @@
 // [2] 내부 상태 변수
 // =========================================================================
 static bool     macro_sending         = false;
-static uint32_t phys_held_mask[4]     = { 0, 0, 0, 0 }; // 최대 128키 물리 홀드 추적
+static uint32_t phys_held_mask[4]     = { 0, 0, 0, 0 }; // 0~76 실제 키 물리 홀드 추적
 
 static bool     macro_active          = false;
 static uint32_t rng_state             = 0x1A2B3C4D;
@@ -332,6 +343,108 @@ static uint32_t pwr_pulse_timer       = 0;
 
 static void macro_work_handler(struct k_work *work);
 K_WORK_DELAYABLE_DEFINE(macro_work, macro_work_handler);
+
+// =========================================================================
+// [2-2] B1 Pro 상단 상태 표시등 (평소 전체 강제 소등 / 매크로 ON 시만 점멸)
+// =========================================================================
+#if DT_NODE_EXISTS(DT_NODELABEL(caps_led))
+static const struct gpio_dt_spec led_caps = GPIO_DT_SPEC_GET(DT_NODELABEL(caps_led), gpios);
+static bool led_caps_inited = false;
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(blue_led))
+static const struct gpio_dt_spec led_bt = GPIO_DT_SPEC_GET(DT_NODELABEL(blue_led), gpios);
+static bool led_bt_inited = false;
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(led_24g))
+static const struct gpio_dt_spec led_rf = GPIO_DT_SPEC_GET(DT_NODELABEL(led_24g), gpios);
+static bool led_rf_inited = false;
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(numlock_led))
+static const struct gpio_dt_spec led_num = GPIO_DT_SPEC_GET(DT_NODELABEL(numlock_led), gpios);
+static bool led_num_inited = false;
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(myled_r))
+static const struct gpio_dt_spec led_r = GPIO_DT_SPEC_GET(DT_NODELABEL(myled_r), gpios);
+static bool led_r_inited = false;
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(myled_g))
+static const struct gpio_dt_spec led_g = GPIO_DT_SPEC_GET(DT_NODELABEL(myled_g), gpios);
+static bool led_g_inited = false;
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(myled_b))
+static const struct gpio_dt_spec led_b = GPIO_DT_SPEC_GET(DT_NODELABEL(myled_b), gpios);
+static bool led_b_inited = false;
+#endif
+
+static __maybe_unused void macro_led_set(const struct gpio_dt_spec *spec, bool *inited, bool on) {
+    if (!gpio_is_ready_dt(spec)) return;
+    if (!(*inited)) {
+        gpio_pin_configure_dt(spec, on ? GPIO_OUTPUT_ACTIVE : GPIO_OUTPUT_INACTIVE);
+        *inited = true;
+        return;
+    }
+    gpio_pin_set_dt(spec, on ? 1 : 0);
+}
+
+static void update_macro_leds(uint32_t now) {
+    // 미사용 LED(2.4G 초록등, NumLock)는 평소·매크로 중 항상 소등
+#if DT_NODE_EXISTS(DT_NODELABEL(led_24g))
+    macro_led_set(&led_rf, &led_rf_inited, false);
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(numlock_led))
+    macro_led_set(&led_num, &led_num_inited, false);
+#endif
+
+    // 1) F10 위 [A] Caps LED: OFF 시 소등 / ON 시 점멸
+#if DT_NODE_EXISTS(DT_NODELABEL(caps_led))
+    bool f10_on = f10_active
+                ? (f10_seq_running ? ((now % 200U) < 100U) : ((now % 1500U) < 100U))
+                : false;
+    macro_led_set(&led_caps, &led_caps_inited, f10_on);
+#endif
+
+    // 2) F11 위 [2.4G/BT] 파랑 LED: OFF 시 소등 / ON 시 점멸
+#if DT_NODE_EXISTS(DT_NODELABEL(blue_led))
+    bool f11_on = f11_active
+                ? (key8_pressed ? true : ((now % 1500U) < 100U))
+                : false;
+    macro_led_set(&led_bt, &led_bt_inited, f11_on);
+#endif
+
+    // 3) F12 위 배터리 RGB LED: OFF 시 소등 / ON 시 상태별 점멸
+    bool r_on = false, g_on = false, b_on = false;
+    if (pwr_arming || pwr_pressed) {
+        r_on = true;
+    } else if (macro_active) {
+        if (manual_paused) {
+            b_on = ((now % 400U) < 150U);
+        } else {
+            uint32_t elapsed = TIMER_DIFF_32(now, f12_idle_timer);
+            uint32_t remain  = (f6_target_ms > elapsed) ? (f6_target_ms - elapsed) : 0;
+            if (remain <= 120000U) {
+                r_on = ((now % 600U) < 150U);
+            } else {
+                g_on = ((now % 1500U) < 100U);
+            }
+        }
+    }
+
+#if DT_NODE_EXISTS(DT_NODELABEL(myled_r))
+    macro_led_set(&led_r, &led_r_inited, r_on);
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(myled_g))
+    macro_led_set(&led_g, &led_g_inited, g_on);
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(myled_b))
+    macro_led_set(&led_b, &led_b_inited, b_on);
+#endif
+}
 
 // =========================================================================
 // [3] ZMK 키 송신·감지 어댑터 및 난수 유틸리티
@@ -944,17 +1057,18 @@ static void stop_all_macros(uint32_t now) {
         f10_manual_cooldown = false;
         cancel_f10_sequence(now);
     }
+    update_macro_leds(now);
 }
 
 // =========================================================================
 // [4] ZMK 이벤트 리스너 (물리 키 홀드 추적 + F10/F11/F12 토글 + Ctrl 리셋)
 // =========================================================================
 static int custom_macro_listener(const zmk_event_t *eh) {
-    // 1) 물리 스위치 눌림/뗌 추적 (매크로 출력 이벤트는 position 이벤트를 발생시키지 않음)
+    // 1) 물리 스위치 눌림/뗌 추적 (인덱스 0~76 실제 키만 반영, 77~81 스위치/충전 핀 제외)
     const struct zmk_position_state_changed *pos_ev = as_zmk_position_state_changed(eh);
     if (pos_ev != NULL) {
         uint32_t pos = pos_ev->position;
-        if (pos < 128U) {
+        if (pos < PHYS_KEY_POS_LIMIT) {
             if (pos_ev->state) {
                 phys_held_mask[pos >> 5] |= (1UL << (pos & 31U));
             } else {
@@ -994,6 +1108,7 @@ static int custom_macro_listener(const zmk_event_t *eh) {
             if (!f10_held && !f12_held) {
                 pwr_sent = false;
             }
+            update_macro_leds(timer_read32());
         }
     }
 
@@ -1018,9 +1133,11 @@ static int custom_macro_listener(const zmk_event_t *eh) {
                     last_any_press_timer = now;
                     current_key_gap_ms   = rand_range(GLOBAL_KEY_GAP_MIN, GLOBAL_KEY_GAP_MAX);
                 }
+                update_macro_leds(now);
                 ensure_macro_tick_running();
             } else {
                 cancel_f10_sequence(now);
+                update_macro_leds(now);
             }
         }
         return ZMK_EV_EVENT_HANDLED;
@@ -1093,9 +1210,11 @@ static int custom_macro_listener(const zmk_event_t *eh) {
 
                 f6_pressed     = false;
                 reset_f12_idle_watch(now);
+                update_macro_leds(now);
                 ensure_macro_tick_running();
             } else {
                 release_all_macro_keys(now);
+                update_macro_leds(now);
             }
         }
         return ZMK_EV_EVENT_HANDLED;
@@ -1115,11 +1234,15 @@ static int custom_macro_listener(const zmk_event_t *eh) {
                     last_any_press_timer = now;
                     current_key_gap_ms   = rand_range(GLOBAL_KEY_GAP_MIN, GLOBAL_KEY_GAP_MAX);
                 }
+                update_macro_leds(now);
                 ensure_macro_tick_running();
-            } else if (key8_pressed) {
-                unregister_code(KEY8_TARGET);
-                mark_key_pressed(now);
-                key8_pressed = false;
+            } else {
+                if (key8_pressed) {
+                    unregister_code(KEY8_TARGET);
+                    mark_key_pressed(now);
+                    key8_pressed = false;
+                }
+                update_macro_leds(now);
             }
         }
         return ZMK_EV_EVENT_HANDLED;
@@ -1170,7 +1293,7 @@ ZMK_SUBSCRIPTION(custom_macro, zmk_position_state_changed);
 ZMK_SUBSCRIPTION(custom_macro, zmk_keycode_state_changed);
 
 // =========================================================================
-// [5] 1ms 주기 매크로 실행 루프 (매크로 활성 중에만 작동, OFF 시 완전 휴면)
+// [5] 매크로 실행 루프 (ON: 1ms 주기 / OFF: 500ms 주기 LED 강제 소등)
 // =========================================================================
 static void macro_tick(void) {
     uint32_t now = timer_read32();
@@ -1635,8 +1758,19 @@ static void macro_tick(void) {
 
 static void macro_work_handler(struct k_work *work) {
     ARG_UNUSED(work);
-    macro_tick();
     if (macro_needs_tick()) {
+        macro_tick();
+        update_macro_leds(timer_read32());
         k_work_reschedule(&macro_work, K_MSEC(1));
+    } else {
+        update_macro_leds(timer_read32());
+        k_work_reschedule(&macro_work, K_MSEC(500));
     }
 }
+
+static int custom_macro_led_init(void) {
+    k_work_reschedule(&macro_work, K_MSEC(500));
+    return 0;
+}
+
+SYS_INIT(custom_macro_led_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
