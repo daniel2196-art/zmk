@@ -1,0 +1,46 @@
+name: Build Keychron B1 Pro ZMK
+
+on:
+  workflow_dispatch:
+    inputs:
+      shield:
+        description: '빌드할 쉴드명 (v1 영문: keychron_b1_us / v2는 b1n 폴더 확인)'
+        required: true
+        default: 'keychron_b1_us'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: zmkfirmware/zmk-build-arm:3.5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize West & fetch modules
+        run: |
+          git config --global --add safe.directory '*'
+          west init -l app/
+          west update
+          west zephyr-export
+
+      - name: Apply Keychron B Pro patches
+        run: |
+          if [ -f "0001-esb-nrf-fix.patch" ]; then
+            git -C zephyr apply --check ../0001-esb-nrf-fix.patch && git -C zephyr apply ../0001-esb-nrf-fix.patch || echo "Patch skipped or already applied"
+          fi
+          if [ -f "app/src/dfu/tdfu_prv.h" ]; then
+            sed -i 's|\.\.\\version\.h|../version.h|g' app/src/dfu/tdfu_prv.h
+          fi
+
+      - name: Build firmware
+        run: |
+          cd app
+          west build -b keychron -p -- -DSHIELD=${{ inputs.shield }}
+
+      - name: Upload firmware (.uf2)
+        uses: actions/upload-artifact@v4
+        with:
+          name: b1pro-${{ inputs.shield }}-firmware
+          path: app/build/zephyr/zmk.uf2
